@@ -89,13 +89,13 @@ def load_flexible_table(path: Path, expected_second_col: str) -> pd.DataFrame:
     # If the first header looks like a data value, reload without a header.
     if len(df.columns) >= 2:
         first_col_name = df.columns[0]
-        known_id_columns = {"realm_id", "userid", "user_id"}
+        known_id_columns = {"user_id", "userid", "realm_id"}
         if first_col_name not in known_id_columns and first_col_name.isdigit():
             df_no_header = pd.read_csv(
                 path, dtype=str, header=None, sep=None, engine="python"
             )
             if len(df_no_header.columns) >= 2:
-                df_no_header.columns = ["realm_id", expected_second_col] + [
+                df_no_header.columns = ["user_id", expected_second_col] + [
                     f"col_{i}" for i in range(2, len(df_no_header.columns))
                 ]
                 return df_no_header
@@ -104,7 +104,7 @@ def load_flexible_table(path: Path, expected_second_col: str) -> pd.DataFrame:
 
 
 def find_id_column(df: pd.DataFrame) -> Optional[str]:
-    for candidate in ("realm_id", "userid", "user_id"):
+    for candidate in ("user_id", "userid", "realm_id"):
         if candidate in df.columns:
             return candidate
     return df.columns[0] if len(df.columns) else None
@@ -157,10 +157,10 @@ class EligibilityStore:
             if len(df.columns) >= 2:
                 id_col = find_id_column(df)
                 status_col = "eligibility" if "eligibility" in df.columns else df.columns[1]
-                for realm_id, status in zip(
+                for user_id, status in zip(
                     clean_series(df[id_col]), clean_series(df[status_col])
                 ):
-                    key = clean_str(realm_id)
+                    key = clean_str(user_id)
                     if key:
                         eligibility_map[key] = clean_str(status)
 
@@ -174,10 +174,10 @@ class EligibilityStore:
                     if "ftd_ead_segment" in df.columns
                     else df.columns[1]
                 )
-                for realm_id, segment in zip(
+                for user_id, segment in zip(
                     clean_series(df[id_col]), clean_series(df[segment_col])
                 ):
-                    key = clean_str(realm_id)
+                    key = clean_str(user_id)
                     if key:
                         ml_map[key] = clean_str(segment)
 
@@ -188,10 +188,10 @@ class EligibilityStore:
             if len(df.columns) >= 2:
                 id_col = find_id_column(df)
                 reason_col = "reason" if "reason" in df.columns else df.columns[1]
-                for realm_id, reason in zip(
+                for user_id, reason in zip(
                     clean_series(df[id_col]), clean_series(df[reason_col])
                 ):
-                    key = clean_str(realm_id)
+                    key = clean_str(user_id)
                     raw_reason = clean_str(reason)
                     if key and raw_reason:
                         reasons = blocked_map.setdefault(key, [])
@@ -212,8 +212,8 @@ class EligibilityStore:
             "blocked_users_count": len(self.blocked_map),
         }
 
-    def _build_rule_checks(self, realm_id: str):
-        ml_segment = self.ml_map.get(realm_id)
+    def _build_rule_checks(self, user_id: str):
+        ml_segment = self.ml_map.get(user_id)
 
         if ml_segment:
             ml_failed = ml_segment.lower() == "reject"
@@ -239,7 +239,7 @@ class EligibilityStore:
         rule_checks = [ml_rule]
         failing_names = ["ML check"] if ml_failed else []
 
-        user_reasons = self.blocked_map.get(realm_id, [])
+        user_reasons = self.blocked_map.get(user_id, [])
         failed_reasons = {reason.strip().lower() for reason in user_reasons}
 
         ordered_reasons = list(dict.fromkeys(self.all_seen_reasons + user_reasons))
@@ -265,16 +265,16 @@ class EligibilityStore:
 
         return rule_checks, failing_names
 
-    def evaluate_user(self, raw_realm_id: str) -> dict:
+    def evaluate_user(self, raw_user_id: str) -> dict:
         self.ensure_fresh()
-        realm_id = clean_str(raw_realm_id)
+        user_id = clean_str(raw_user_id)
 
-        if not realm_id:
-            raise ValueError("Realm ID is required.")
+        if not user_id:
+            raise ValueError("User ID is required.")
 
-        eligibility_raw = self.eligibility_map.get(realm_id)
-        ml_segment = self.ml_map.get(realm_id)
-        user_reasons = self.blocked_map.get(realm_id, [])
+        eligibility_raw = self.eligibility_map.get(user_id)
+        ml_segment = self.ml_map.get(user_id)
+        user_reasons = self.blocked_map.get(user_id, [])
 
         found_in_data = (
             eligibility_raw is not None
@@ -284,10 +284,10 @@ class EligibilityStore:
 
         if not found_in_data:
             return {
-                "realm_id": realm_id,
+                "user_id": user_id,
                 "found": False,
                 "eligible": False,
-                "headline": f"Realm ID {realm_id} not found",
+                "headline": f"User ID {user_id} not found",
                 "failing_summary": (
                     "No record found in Eligibility, ML output, or Blocked users CSVs."
                 ),
@@ -300,15 +300,15 @@ class EligibilityStore:
 
         if normalized_eligibility == "eligible":
             return {
-                "realm_id": realm_id,
+                "user_id": user_id,
                 "found": True,
                 "eligible": True,
-                "headline": f"Realm ID {realm_id} is eligible",
+                "headline": f"User ID {user_id} is eligible",
                 "failing_summary": None,
                 "rule_checks": [],
             }
 
-        rule_checks, failing_names = self._build_rule_checks(realm_id)
+        rule_checks, failing_names = self._build_rule_checks(user_id)
         is_not_eligible = normalized_eligibility in {"not eligible", "ineligible"}
 
         if is_not_eligible or failing_names:
@@ -317,19 +317,19 @@ class EligibilityStore:
                 summary_items.append("Eligibility status (Not eligible)")
 
             return {
-                "realm_id": realm_id,
+                "user_id": user_id,
                 "found": True,
                 "eligible": False,
-                "headline": f"Realm ID {realm_id} is not eligible",
+                "headline": f"User ID {user_id} is not eligible",
                 "failing_summary": "Failing: " + ", ".join(summary_items),
                 "rule_checks": rule_checks,
             }
 
         return {
-            "realm_id": realm_id,
+            "user_id": user_id,
             "found": True,
             "eligible": True,
-            "headline": f"Realm ID {realm_id} is eligible",
+            "headline": f"User ID {user_id} is eligible",
             "failing_summary": None,
             "rule_checks": rule_checks,
         }
@@ -420,7 +420,7 @@ st.markdown(
 # ---------------------------------------------------------------------
 st.title("EXI Underwriting Assistant")
 st.markdown(
-    '<p class="subtitle">Enter a Realm ID to check eligibility and identify the rule '
+    '<p class="subtitle">Enter a User ID to check eligibility and identify the rule '
     "that is blocking the user.</p>",
     unsafe_allow_html=True,
 )
@@ -439,23 +439,23 @@ if missing_files:
         "or update the file paths in the code."
     )
 
-realm_id_input = st.text_input(
-    "Realm ID",
-    placeholder="Enter Realm ID",
-    help="Enter the Realm ID to run the eligibility checks.",
+user_id_input = st.text_input(
+    "User ID",
+    placeholder="Enter User ID",
+    help="Enter the User ID to run the eligibility checks.",
 )
 
 check_clicked = st.button("Check user", type="primary", use_container_width=False)
 
 if check_clicked:
-    if not realm_id_input.strip():
-        st.warning("Please enter a Realm ID.")
+    if not user_id_input.strip():
+        st.warning("Please enter a User ID.")
     elif missing_files:
         st.error("Cannot run the eligibility check until the required CSV files are available.")
     else:
         try:
             store = get_store()
-            result = store.evaluate_user(realm_id_input)
+            result = store.evaluate_user(user_id_input)
 
             if not result["found"]:
                 result_class = "result-notfound"
