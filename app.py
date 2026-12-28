@@ -89,7 +89,7 @@ def load_flexible_table(path: Path, expected_second_col: str) -> pd.DataFrame:
     # If the first header looks like a data value, reload without a header.
     if len(df.columns) >= 2:
         first_col_name = df.columns[0]
-        known_id_columns = {"user_id", "userid", "realm_id"}
+        known_id_columns = {"user_id", "userid"}
         if first_col_name not in known_id_columns and first_col_name.isdigit():
             df_no_header = pd.read_csv(
                 path, dtype=str, header=None, sep=None, engine="python"
@@ -104,7 +104,7 @@ def load_flexible_table(path: Path, expected_second_col: str) -> pd.DataFrame:
 
 
 def find_id_column(df: pd.DataFrame) -> Optional[str]:
-    for candidate in ("user_id", "userid", "realm_id"):
+    for candidate in ("user_id", "userid"):
         if candidate in df.columns:
             return candidate
     return df.columns[0] if len(df.columns) else None
