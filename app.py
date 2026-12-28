@@ -1,9 +1,20 @@
 from pathlib import Path
 from typing import Optional
+import html
+
 import pandas as pd
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import HTMLResponse
-import uvicorn
+import streamlit as st
+
+
+# ---------------------------------------------------------------------
+# Page configuration
+# ---------------------------------------------------------------------
+st.set_page_config(
+    page_title="EXI Underwriting Assistant",
+    page_icon="🔎",
+    layout="wide",
+    initial_sidebar_state="collapsed",
+)
 
 BASE_DIR = Path(__file__).resolve().parent
 
@@ -11,6 +22,10 @@ ELIGIBILITY_CSV = BASE_DIR / "Eligibility.csv"
 ML_OUTPUT_CSV = BASE_DIR / "ML_output.csv"
 BLOCKED_USERS_CSV = BASE_DIR / "Blocked_user_2026_12_16.csv"
 
+
+# ---------------------------------------------------------------------
+# Blocker rule labels
+# ---------------------------------------------------------------------
 BLOCKER_RULE_DEFS: dict[str, tuple[str, str]] = {
     "30_dpd": ("30+ DPD blocker", "30+ DPD"),
     "30+ dpd": ("30+ DPD blocker", "30+ DPD"),
@@ -31,11 +46,14 @@ BLOCKER_RULE_DEFS: dict[str, tuple[str, str]] = {
 }
 
 
+# ---------------------------------------------------------------------
+# Utility functions
+# ---------------------------------------------------------------------
 def clean_str(val: object) -> str:
     if val is None:
         return ""
-    s = str(val).replace("\xa0", "").replace("\u200b", "").strip()
-    return "" if s.lower() == "nan" else s
+    value = str(val).replace("\xa0", "").replace("\u200b", "").strip()
+    return "" if value.lower() in {"nan", "none"} else value
 
 
 def clean_series(series: pd.Series) -> pd.Series:
@@ -50,14 +68,17 @@ def clean_series(series: pd.Series) -> pd.Series:
 def normalize_columns(df: pd.DataFrame) -> pd.DataFrame:
     df = df.copy()
     df.columns = [
-        str(c).replace("\xa0", "").strip().lower().replace(" ", "_")
-        for c in df.columns
+        str(col).replace("\xa0", "").strip().lower().replace(" ", "_")
+        for col in df.columns
     ]
     return df
 
 
 def load_flexible_table(path: Path, expected_second_col: str) -> pd.DataFrame:
-    """Loads CSV, TSV, or whitespace-delimited files safely."""
+    """Load CSV/TSV data and handle files that do not have a header row."""
+    if not path.exists():
+        return pd.DataFrame()
+
     try:
         df = pd.read_csv(path, dtype=str, sep=None, engine="python")
     except Exception:
@@ -65,20 +86,28 @@ def load_flexible_table(path: Path, expected_second_col: str) -> pd.DataFrame:
 
     df = normalize_columns(df)
 
-    # Handle case where a file has no header row and first column looks like a UserId
+    # If the first header looks like a data value, reload without a header.
     if len(df.columns) >= 2:
         first_col_name = df.columns[0]
-        if first_col_name not in {"userid", "user_id"} and first_col_name.isdigit():
-            df_no_hdr = pd.read_csv(
+        known_id_columns = {"realm_id", "userid", "user_id"}
+        if first_col_name not in known_id_columns and first_col_name.isdigit():
+            df_no_header = pd.read_csv(
                 path, dtype=str, header=None, sep=None, engine="python"
             )
-            if len(df_no_hdr.columns) >= 2:
-                df_no_hdr.columns = ["userid", expected_second_col] + [
-                    f"col_{i}" for i in range(2, len(df_no_hdr.columns))
+            if len(df_no_header.columns) >= 2:
+                df_no_header.columns = ["realm_id", expected_second_col] + [
+                    f"col_{i}" for i in range(2, len(df_no_header.columns))
                 ]
-                return df_no_hdr
+                return df_no_header
 
     return df
+
+
+def find_id_column(df: pd.DataFrame) -> Optional[str]:
+    for candidate in ("realm_id", "userid", "user_id"):
+        if candidate in df.columns:
+            return candidate
+    return df.columns[0] if len(df.columns) else None
 
 
 def format_reason_rule(raw_reason: str) -> tuple[str, str]:
@@ -86,9 +115,12 @@ def format_reason_rule(raw_reason: str) -> tuple[str, str]:
     if key in BLOCKER_RULE_DEFS:
         return BLOCKER_RULE_DEFS[key]
     pretty = raw_reason.strip().replace("_", " ")
-    return (pretty, raw_reason.strip())
+    return pretty, raw_reason.strip()
 
 
+# ---------------------------------------------------------------------
+# Eligibility data store
+# ---------------------------------------------------------------------
 class EligibilityStore:
     def __init__(
         self,
@@ -110,107 +142,88 @@ class EligibilityStore:
         )
         self.reload()
 
-    def _current_mtimes(self) -> tuple[Optional[float], Optional[float], Optional[float]]:
+    def _current_mtimes(self):
         paths = (self.eligibility_path, self.ml_path, self.blocked_path)
-        return tuple(p.stat().st_mtime if p.exists() else None for p in paths)
+        return tuple(path.stat().st_mtime if path.exists() else None for path in paths)
 
     def ensure_fresh(self) -> None:
         if self._current_mtimes() != self._mtimes:
             self.reload()
 
     def reload(self) -> dict[str, int]:
-        elig_map: dict[str, str] = {}
+        eligibility_map: dict[str, str] = {}
         if self.eligibility_path.exists():
-            df_elig = load_flexible_table(self.eligibility_path, "eligibility")
-            if len(df_elig.columns) >= 2:
-                uid_col = (
-                    "userid"
-                    if "userid" in df_elig.columns
-                    else ("user_id" if "user_id" in df_elig.columns else df_elig.columns[0])
-                )
-                status_col = (
-                    "eligibility"
-                    if "eligibility" in df_elig.columns
-                    else df_elig.columns[1]
-                )
-                for uid, status in zip(
-                    clean_series(df_elig[uid_col]), clean_series(df_elig[status_col])
+            df = load_flexible_table(self.eligibility_path, "eligibility")
+            if len(df.columns) >= 2:
+                id_col = find_id_column(df)
+                status_col = "eligibility" if "eligibility" in df.columns else df.columns[1]
+                for realm_id, status in zip(
+                    clean_series(df[id_col]), clean_series(df[status_col])
                 ):
-                    u = clean_str(uid)
-                    st = clean_str(status)
-                    if u:
-                        elig_map[u] = st
+                    key = clean_str(realm_id)
+                    if key:
+                        eligibility_map[key] = clean_str(status)
 
         ml_map: dict[str, str] = {}
         if self.ml_path.exists():
-            df_ml = load_flexible_table(self.ml_path, "ftd_ead_segment")
-            if len(df_ml.columns) >= 2:
-                uid_col = (
-                    "userid"
-                    if "userid" in df_ml.columns
-                    else ("user_id" if "user_id" in df_ml.columns else df_ml.columns[0])
-                )
-                seg_col = (
+            df = load_flexible_table(self.ml_path, "ftd_ead_segment")
+            if len(df.columns) >= 2:
+                id_col = find_id_column(df)
+                segment_col = (
                     "ftd_ead_segment"
-                    if "ftd_ead_segment" in df_ml.columns
-                    else df_ml.columns[1]
+                    if "ftd_ead_segment" in df.columns
+                    else df.columns[1]
                 )
-                for uid, seg in zip(
-                    clean_series(df_ml[uid_col]), clean_series(df_ml[seg_col])
+                for realm_id, segment in zip(
+                    clean_series(df[id_col]), clean_series(df[segment_col])
                 ):
-                    u = clean_str(uid)
-                    sg = clean_str(seg)
-                    if u:
-                        ml_map[u] = sg
+                    key = clean_str(realm_id)
+                    if key:
+                        ml_map[key] = clean_str(segment)
 
         blocked_map: dict[str, list[str]] = {}
         seen_reasons: list[str] = []
         if self.blocked_path.exists():
-            df_blk = load_flexible_table(self.blocked_path, "reason")
-            if len(df_blk.columns) >= 2:
-                uid_col = (
-                    "userid"
-                    if "userid" in df_blk.columns
-                    else ("user_id" if "user_id" in df_blk.columns else df_blk.columns[0])
-                )
-                reason_col = (
-                    "reason" if "reason" in df_blk.columns else df_blk.columns[1]
-                )
-                for uid, reason in zip(
-                    clean_series(df_blk[uid_col]), clean_series(df_blk[reason_col])
+            df = load_flexible_table(self.blocked_path, "reason")
+            if len(df.columns) >= 2:
+                id_col = find_id_column(df)
+                reason_col = "reason" if "reason" in df.columns else df.columns[1]
+                for realm_id, reason in zip(
+                    clean_series(df[id_col]), clean_series(df[reason_col])
                 ):
-                    u = clean_str(uid)
-                    rs = clean_str(reason)
-                    if u and rs:
-                        r_list = blocked_map.setdefault(u, [])
-                        if rs not in r_list:
-                            r_list.append(rs)
-                        if rs not in seen_reasons:
-                            seen_reasons.append(rs)
+                    key = clean_str(realm_id)
+                    raw_reason = clean_str(reason)
+                    if key and raw_reason:
+                        reasons = blocked_map.setdefault(key, [])
+                        if raw_reason not in reasons:
+                            reasons.append(raw_reason)
+                        if raw_reason not in seen_reasons:
+                            seen_reasons.append(raw_reason)
 
-        self.eligibility_map = elig_map
+        self.eligibility_map = eligibility_map
         self.ml_map = ml_map
         self.blocked_map = blocked_map
         self.all_seen_reasons = seen_reasons
         self._mtimes = self._current_mtimes()
+
         return {
             "eligibility_count": len(self.eligibility_map),
             "ml_count": len(self.ml_map),
             "blocked_users_count": len(self.blocked_map),
         }
 
-    def _build_rule_checks(self, uid: str) -> tuple[list[dict], list[str]]:
-        # Step 2: ML check
-        ml_seg = self.ml_map.get(uid)
-        if ml_seg:
-            ml_failed = ml_seg.lower() == "reject"
+    def _build_rule_checks(self, realm_id: str):
+        ml_segment = self.ml_map.get(realm_id)
+
+        if ml_segment:
+            ml_failed = ml_segment.lower() == "reject"
             ml_rule = {
                 "title": "ML check",
-                "subtitle": f"Value: {ml_seg}",
+                "subtitle": f"Value: {ml_segment}",
                 "detail": (
                     "ML rejected (FTD_EAD_Segment = REJECT)"
                     if ml_failed
-                    else f"ML accepted (FTD_EAD_Segment = {ml_seg})"
+                    else f"ML accepted (FTD_EAD_Segment = {ml_segment})"
                 ),
                 "passed": not ml_failed,
             }
@@ -223,28 +236,22 @@ class EligibilityStore:
                 "passed": True,
             }
 
-        rule_checks: list[dict] = [ml_rule]
-        failing_names: list[str] = ["ML check"] if ml_failed else []
+        rule_checks = [ml_rule]
+        failing_names = ["ML check"] if ml_failed else []
 
-        # Step 3: Blocker query
-        user_reasons = self.blocked_map.get(uid, [])
-        failed_reasons_set = {r.strip().lower() for r in user_reasons}
+        user_reasons = self.blocked_map.get(realm_id, [])
+        failed_reasons = {reason.strip().lower() for reason in user_reasons}
 
-        ordered_raw_reasons: list[str] = []
-        for r in self.all_seen_reasons:
-            if r not in ordered_raw_reasons:
-                ordered_raw_reasons.append(r)
-        for r in user_reasons:
-            if r not in ordered_raw_reasons:
-                ordered_raw_reasons.append(r)
-
+        ordered_reasons = list(dict.fromkeys(self.all_seen_reasons + user_reasons))
         seen_titles: set[str] = set()
-        for raw_r in ordered_raw_reasons:
-            title, detail = format_reason_rule(raw_r)
+
+        for raw_reason in ordered_reasons:
+            title, detail = format_reason_rule(raw_reason)
             if title in seen_titles:
                 continue
             seen_titles.add(title)
-            is_fail = raw_r.strip().lower() in failed_reasons_set
+
+            is_fail = raw_reason.strip().lower() in failed_reasons
             rule_checks.append(
                 {
                     "title": title,
@@ -258,412 +265,251 @@ class EligibilityStore:
 
         return rule_checks, failing_names
 
-    def evaluate_user(self, raw_userid: str) -> dict:
+    def evaluate_user(self, raw_realm_id: str) -> dict:
         self.ensure_fresh()
-        uid = clean_str(raw_userid)
-        if not uid:
-            raise HTTPException(status_code=400, detail="User ID is required.")
+        realm_id = clean_str(raw_realm_id)
 
-        elig_raw = self.eligibility_map.get(uid)
-        ml_seg = self.ml_map.get(uid)
-        user_reasons = self.blocked_map.get(uid, [])
+        if not realm_id:
+            raise ValueError("Realm ID is required.")
 
-        in_any_file = (
-            elig_raw is not None or ml_seg is not None or len(user_reasons) > 0
+        eligibility_raw = self.eligibility_map.get(realm_id)
+        ml_segment = self.ml_map.get(realm_id)
+        user_reasons = self.blocked_map.get(realm_id, [])
+
+        found_in_data = (
+            eligibility_raw is not None
+            or ml_segment is not None
+            or bool(user_reasons)
         )
-        if not in_any_file:
+
+        if not found_in_data:
             return {
-                "userid": uid,
+                "realm_id": realm_id,
                 "found": False,
                 "eligible": False,
-                "headline": f"User {uid} not found",
-                "failing_summary": "No record found in Eligibility, ML output, or Blocked users CSVs.",
+                "headline": f"Realm ID {realm_id} not found",
+                "failing_summary": (
+                    "No record found in Eligibility, ML output, or Blocked users CSVs."
+                ),
                 "rule_checks": [],
             }
 
-        # Step 1: Check eligibility first; if eligible, return eligible immediately
-        norm_elig = elig_raw.lower().replace("_", " ") if elig_raw else ""
-        if norm_elig == "eligible":
+        normalized_eligibility = (
+            eligibility_raw.lower().replace("_", " ") if eligibility_raw else ""
+        )
+
+        if normalized_eligibility == "eligible":
             return {
-                "userid": uid,
+                "realm_id": realm_id,
                 "found": True,
                 "eligible": True,
-                "headline": f"User {uid} is eligible",
+                "headline": f"Realm ID {realm_id} is eligible",
                 "failing_summary": None,
                 "rule_checks": [],
             }
 
-        # Not eligible (or not listed as eligible): Step 2 (ML) -> Step 3 (Blocker query)
-        rule_checks, failing_names = self._build_rule_checks(uid)
+        rule_checks, failing_names = self._build_rule_checks(realm_id)
+        is_not_eligible = normalized_eligibility in {"not eligible", "ineligible"}
 
-        is_not_eligible_in_csv = norm_elig in {"not eligible", "ineligible"}
-        if is_not_eligible_in_csv or failing_names:
+        if is_not_eligible or failing_names:
             summary_items = list(failing_names)
-            if not summary_items and is_not_eligible_in_csv:
+            if not summary_items and is_not_eligible:
                 summary_items.append("Eligibility status (Not eligible)")
+
             return {
-                "userid": uid,
+                "realm_id": realm_id,
                 "found": True,
                 "eligible": False,
-                "headline": f"User {uid} is not eligible",
+                "headline": f"Realm ID {realm_id} is not eligible",
                 "failing_summary": "Failing: " + ", ".join(summary_items),
                 "rule_checks": rule_checks,
             }
 
         return {
-            "userid": uid,
+            "realm_id": realm_id,
             "found": True,
             "eligible": True,
-            "headline": f"User {uid} is eligible",
+            "headline": f"Realm ID {realm_id} is eligible",
             "failing_summary": None,
             "rule_checks": rule_checks,
         }
 
 
-app = FastAPI(title="EXI underwriting assistant")
-store = EligibilityStore()
+@st.cache_resource
+def get_store() -> EligibilityStore:
+    return EligibilityStore()
 
 
-@app.get("/", response_class=HTMLResponse)
-def home() -> str:
-    return """
-<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>EXI underwriting assistant</title>
-  <style>
-    :root {
-      --bg-page: #0d1112;
-      --bg-card: #14191a;
-      --bg-input: #14191a;
-      --border: #273032;
-      --text-primary: #f1f5f9;
-      --text-muted: #94a3b8;
-      --accent: #6ee7b7;
-      --accent-hover: #5eead4;
-      --accent-text: #06281e;
-      --fail-bg: rgba(127, 29, 29, 0.34);
-      --fail-border: rgba(248, 113, 113, 0.25);
-      --fail-title: #fca5a5;
-      --fail-sub: #fca5a5;
-      --fail-badge: #f87171;
-      --pass-badge: #4ade80;
+# ---------------------------------------------------------------------
+# Styling
+# ---------------------------------------------------------------------
+st.markdown(
+    """
+    <style>
+    .stApp {
+        background: #0d1112;
+        color: #f1f5f9;
     }
-
-    * {
-      box-sizing: border-box;
+    .block-container {
+        max-width: 980px;
+        padding-top: 3rem;
+        padding-bottom: 4rem;
     }
-
-    body {
-      margin: 0;
-      min-height: 100vh;
-      background: var(--bg-page);
-      color: var(--text-primary);
-      font-family: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
-      padding: 40px 24px 64px;
+    h1, h2, h3, p, label {
+        color: #f1f5f9;
     }
-
-    .container {
-      max-width: 980px;
-      margin: 0 auto;
-    }
-
-    h1 {
-      margin: 0 0 8px;
-      font-size: 2rem;
-      font-weight: 700;
-      letter-spacing: -0.02em;
-      color: var(--text-primary);
-    }
-
     .subtitle {
-      margin: 0 0 28px;
-      font-size: 1rem;
-      color: var(--text-muted);
+        color: #94a3b8;
+        margin-top: -8px;
+        margin-bottom: 28px;
     }
-
-    .search-form {
-      display: flex;
-      gap: 14px;
-      align-items: center;
-      margin-bottom: 24px;
+    .result-card {
+        padding: 20px 24px;
+        border-radius: 12px;
+        margin: 22px 0;
+        border: 1px solid transparent;
     }
-
-    .uid-input {
-      flex: 1;
-      height: 54px;
-      padding: 0 18px;
-      font-size: 1.05rem;
-      color: var(--text-primary);
-      background: var(--bg-input);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      outline: none;
-      transition: border-color 0.15s ease;
+    .result-eligible {
+        background: rgba(6, 78, 59, 0.35);
+        border-color: rgba(74, 222, 128, 0.3);
     }
-
-    .uid-input:focus {
-      border-color: var(--accent);
+    .result-ineligible {
+        background: rgba(127, 29, 29, 0.34);
+        border-color: rgba(248, 113, 113, 0.25);
     }
-
-    .check-btn {
-      height: 54px;
-      padding: 0 26px;
-      font-size: 1rem;
-      font-weight: 600;
-      color: var(--accent-text);
-      background: var(--accent);
-      border: none;
-      border-radius: 10px;
-      cursor: pointer;
-      white-space: nowrap;
-      transition: background 0.15s ease;
+    .result-notfound {
+        background: rgba(120, 53, 15, 0.32);
+        border-color: rgba(251, 191, 36, 0.3);
     }
-
-    .check-btn:hover {
-      background: var(--accent-hover);
+    .result-title {
+        font-size: 1.35rem;
+        font-weight: 700;
+        margin-bottom: 6px;
     }
-
-    .banner {
-      display: none;
-      padding: 20px 24px;
-      border-radius: 12px;
-      margin-bottom: 24px;
-      border: 1px solid transparent;
+    .result-eligible .result-title { color: #86efac; }
+    .result-ineligible .result-title { color: #fca5a5; }
+    .result-notfound .result-title { color: #fde68a; }
+    .result-sub { color: #f1f5f9; }
+    .rule-card {
+        background: #14191a;
+        border: 1px solid #273032;
+        border-radius: 10px;
+        padding: 16px 18px;
+        margin-bottom: 10px;
     }
-
-    .banner.not-eligible {
-      display: block;
-      background: var(--fail-bg);
-      border-color: var(--fail-border);
-    }
-
-    .banner.eligible {
-      display: block;
-      background: rgba(6, 78, 59, 0.35);
-      border-color: rgba(74, 222, 128, 0.3);
-    }
-
-    .banner.not-found {
-      display: block;
-      background: rgba(120, 53, 15, 0.32);
-      border-color: rgba(251, 191, 36, 0.3);
-    }
-
-    .banner-title {
-      font-size: 1.35rem;
-      font-weight: 700;
-      margin: 0;
-    }
-
-    .banner.not-eligible .banner-title {
-      color: var(--fail-title);
-    }
-
-    .banner.eligible .banner-title {
-      color: #86efac;
-    }
-
-    .banner.not-found .banner-title {
-      color: #fde68a;
-    }
-
-    .banner-sub {
-      margin-top: 6px;
-      font-size: 1rem;
-    }
-
-    .banner.not-eligible .banner-sub {
-      color: var(--fail-sub);
-    }
-
-    .banner.eligible .banner-sub {
-      color: #bbf7d0;
-    }
-
-    .banner.not-found .banner-sub {
-      color: #fcd34d;
-    }
-
-    .rules-card {
-      display: none;
-      background: var(--bg-card);
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      overflow: hidden;
-    }
-
-    .rules-card.visible {
-      display: block;
-    }
-
-    .rules-header {
-      padding: 18px 24px;
-      font-size: 1.15rem;
-      font-weight: 600;
-      border-bottom: 1px solid var(--border);
-      color: var(--text-primary);
-    }
-
-    .rule-row {
-      display: flex;
-      align-items: flex-start;
-      justify-content: space-between;
-      gap: 16px;
-      padding: 18px 24px;
-      border-bottom: 1px solid var(--border);
-    }
-
-    .rule-row:last-child {
-      border-bottom: none;
-    }
-
     .rule-title {
-      font-size: 1.05rem;
-      font-weight: 500;
-      color: var(--text-primary);
+        color: #f1f5f9;
+        font-weight: 600;
+        font-size: 1rem;
     }
-
     .rule-meta {
-      margin-top: 4px;
-      font-size: 0.94rem;
-      color: var(--text-muted);
-      line-height: 1.45;
+        color: #94a3b8;
+        font-size: 0.92rem;
+        margin-top: 5px;
     }
+    .pass { color: #4ade80; font-weight: 700; }
+    .fail { color: #f87171; font-weight: 700; }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
 
-    .badge-fail {
-      font-size: 1rem;
-      font-weight: 600;
-      color: var(--fail-badge);
-      flex-shrink: 0;
-    }
 
-    .badge-pass {
-      font-size: 1rem;
-      font-weight: 600;
-      color: var(--pass-badge);
-      flex-shrink: 0;
-    }
-  </style>
-</head>
-<body>
-  <div class="container">
-    <h1>EXI underwriting assistant</h1>
-    <p class="subtitle">Enter a user ID to see eligibility and the limit, or the exact rule that is failing.</p>
+# ---------------------------------------------------------------------
+# Main application
+# ---------------------------------------------------------------------
+st.title("EXI Underwriting Assistant")
+st.markdown(
+    '<p class="subtitle">Enter a Realm ID to check eligibility and identify the rule '
+    "that is blocking the user.</p>",
+    unsafe_allow_html=True,
+)
 
-    <form id="lookupForm" class="search-form">
-      <input
-        id="useridInput"
-        class="uid-input"
-        type="text"
-        placeholder="Enter user ID"
-        autocomplete="off"
-        required
-      />
-      <button type="submit" class="check-btn">Check user</button>
-    </form>
+# Verify that the required data files are present before accepting a lookup.
+required_files = [ELIGIBILITY_CSV, ML_OUTPUT_CSV, BLOCKED_USERS_CSV]
+missing_files = [path.name for path in required_files if not path.exists()]
 
-    <div id="banner" class="banner">
-      <div id="bannerTitle" class="banner-title"></div>
-      <div id="bannerSub" class="banner-sub"></div>
-    </div>
+if missing_files:
+    st.error(
+        "The following required CSV file(s) are missing from the GitHub repository: "
+        + ", ".join(missing_files)
+    )
+    st.info(
+        "Upload these CSV files to the same repository folder as app.py, "
+        "or update the file paths in the code."
+    )
 
-    <div id="rulesCard" class="rules-card">
-      <div class="rules-header">Rule checks</div>
-      <div id="rulesList"></div>
-    </div>
-  </div>
+realm_id_input = st.text_input(
+    "Realm ID",
+    placeholder="Enter Realm ID",
+    help="Enter the Realm ID to run the eligibility checks.",
+)
 
-  <script>
-    const form = document.getElementById("lookupForm");
-    const input = document.getElementById("useridInput");
-    const banner = document.getElementById("banner");
-    const bannerTitle = document.getElementById("bannerTitle");
-    const bannerSub = document.getElementById("bannerSub");
-    const rulesCard = document.getElementById("rulesCard");
-    const rulesList = document.getElementById("rulesList");
+check_clicked = st.button("Check user", type="primary", use_container_width=False)
 
-    function escapeHtml(str) {
-      return String(str)
-        .replace(/&/g, "&amp;")
-        .replace(/</g, "&lt;")
-        .replace(/>/g, "&gt;")
-        .replace(/"/g, "&quot;");
-    }
+if check_clicked:
+    if not realm_id_input.strip():
+        st.warning("Please enter a Realm ID.")
+    elif missing_files:
+        st.error("Cannot run the eligibility check until the required CSV files are available.")
+    else:
+        try:
+            store = get_store()
+            result = store.evaluate_user(realm_id_input)
 
-    form.addEventListener("submit", async (e) => {
-      e.preventDefault();
-      const uid = input.value.trim();
-      if (!uid) return;
+            if not result["found"]:
+                result_class = "result-notfound"
+            elif result["eligible"]:
+                result_class = "result-eligible"
+            else:
+                result_class = "result-ineligible"
 
-      const res = await fetch(`/api/eligibility/${encodeURIComponent(uid)}`);
-      const data = await res.json();
+            summary_html = (
+                f'<div class="result-sub">{html.escape(result["failing_summary"])}</div>'
+                if result.get("failing_summary")
+                else ""
+            )
 
-      banner.className = "banner";
-      bannerSub.textContent = "";
-      rulesList.innerHTML = "";
-      rulesCard.className = "rules-card";
-
-      if (!res.ok) {
-        banner.classList.add("not-found");
-        bannerTitle.textContent = "Error";
-        bannerSub.textContent = data.detail || "Unable to check user.";
-        return;
-      }
-
-      if (!data.found) {
-        banner.classList.add("not-found");
-        bannerTitle.textContent = data.headline;
-        bannerSub.textContent = data.failing_summary || "";
-        return;
-      }
-
-      if (data.eligible) {
-        banner.classList.add("eligible");
-        bannerTitle.textContent = data.headline;
-      } else {
-        banner.classList.add("not-eligible");
-        bannerTitle.textContent = data.headline;
-        if (data.failing_summary) {
-          bannerSub.textContent = data.failing_summary;
-        }
-      }
-
-      if (Array.isArray(data.rule_checks) && data.rule_checks.length > 0) {
-        rulesCard.classList.add("visible");
-        rulesList.innerHTML = data.rule_checks
-          .map((rule) => {
-            const lines = [];
-            if (rule.subtitle) lines.push(`<div>${escapeHtml(rule.subtitle)}</div>`);
-            if (rule.detail) lines.push(`<div>${escapeHtml(rule.detail)}</div>`);
-            const badgeClass = rule.passed ? "badge-pass" : "badge-fail";
-            const badgeText = rule.passed ? "Pass" : "Fail";
-            return `
-              <div class="rule-row">
-                <div>
-                  <div class="rule-title">${escapeHtml(rule.title)}</div>
-                  ${lines.length ? `<div class="rule-meta">${lines.join("")}</div>` : ""}
+            st.markdown(
+                f"""
+                <div class="result-card {result_class}">
+                    <div class="result-title">{html.escape(result["headline"])}</div>
+                    {summary_html}
                 </div>
-                <div class="${badgeClass}">${badgeText}</div>
-              </div>
-            `;
-          })
-          .join("");
-      }
-    });
-  </script>
-</body>
-</html>
-"""
+                """,
+                unsafe_allow_html=True,
+            )
 
+            checks = result.get("rule_checks", [])
+            if checks:
+                st.subheader("Rule checks")
+                for check in checks:
+                    status_class = "pass" if check["passed"] else "fail"
+                    status_text = "PASS" if check["passed"] else "FAIL"
+                    detail_parts = [
+                        part for part in (check.get("subtitle"), check.get("detail")) if part
+                    ]
+                    detail_html = "".join(
+                        f'<div class="rule-meta">{html.escape(str(part))}</div>'
+                        for part in detail_parts
+                    )
+                    st.markdown(
+                        f"""
+                        <div class="rule-card">
+                            <div style="display:flex;justify-content:space-between;gap:16px;">
+                                <div>
+                                    <div class="rule-title">{html.escape(str(check["title"]))}</div>
+                                    {detail_html}
+                                </div>
+                                <div class="{status_class}">{status_text}</div>
+                            </div>
+                        </div>
+                        """,
+                        unsafe_allow_html=True,
+                    )
+            elif result["found"] and result["eligible"]:
+                st.success("No failing rules were returned for this eligible user.")
 
-@app.get("/api/eligibility/{userid}")
-def get_eligibility(userid: str) -> dict:
-    return store.evaluate_user(userid)
-
-
-if __name__ == "__main__":
-    print("Starting server on http://127.0.0.1:8000 ...")
-    uvicorn.run(app, host="127.0.0.1", port=8000, reload=False)
+        except Exception as exc:
+            st.exception(exc)
+            st.error("The eligibility check could not be completed. Please review the error above.")
