@@ -21,6 +21,7 @@ BASE_DIR = Path(__file__).resolve().parent
 ELIGIBILITY_CSV = BASE_DIR / "Eligibility.csv"
 ML_OUTPUT_CSV = BASE_DIR / "ML_output.csv"
 BLOCKED_USERS_CSV = BASE_DIR / "Blocked_user_2026_12_16.csv"
+EXI_DETAILS_XLSX = BASE_DIR / "EXI_latest_logs_2026_12_30.xlsx"
 
 
 # ---------------------------------------------------------------------
@@ -127,15 +128,18 @@ class EligibilityStore:
         eligibility_path: Path = ELIGIBILITY_CSV,
         ml_path: Path = ML_OUTPUT_CSV,
         blocked_path: Path = BLOCKED_USERS_CSV,
+        details_path: Path = EXI_DETAILS_XLSX,
     ) -> None:
         self.eligibility_path = eligibility_path
         self.ml_path = ml_path
         self.blocked_path = blocked_path
+        self.details_path = details_path
         self.eligibility_map: dict[str, str] = {}
         self.ml_map: dict[str, str] = {}
         self.blocked_map: dict[str, list[str]] = {}
         self.all_seen_reasons: list[str] = []
-        self._mtimes: tuple[Optional[float], Optional[float], Optional[float]] = (
+        self.details_map: dict[str, dict] = {}
+        self._mtimes: tuple = (
             None,
             None,
             None,
@@ -143,7 +147,7 @@ class EligibilityStore:
         self.reload()
 
     def _current_mtimes(self):
-        paths = (self.eligibility_path, self.ml_path, self.blocked_path)
+        paths = (self.eligibility_path, self.ml_path, self.blocked_path, self.details_path)
         return tuple(path.stat().st_mtime if path.exists() else None for path in paths)
 
     def ensure_fresh(self) -> None:
@@ -200,9 +204,36 @@ class EligibilityStore:
                         if raw_reason not in seen_reasons:
                             seen_reasons.append(raw_reason)
 
+        # Load the separate underwriting-details Excel file.
+        details_map: dict[str, dict] = {}
+        if self.details_path.exists():
+            details_df = pd.read_excel(self.details_path, dtype={"userid": str})
+            details_df = normalize_columns(details_df)
+            required_detail_columns = [
+                "userid", "last_loan_amount", "eligible_amount", "lender",
+                "interest_rate", "processing_fees", "current_dbto", "old_dbto",
+            ]
+            missing_detail_columns = [
+                col for col in required_detail_columns if col not in details_df.columns
+            ]
+            if missing_detail_columns:
+                raise ValueError(
+                    "Missing columns in EXI details Excel: " + ", ".join(missing_detail_columns)
+                )
+
+            details_df["userid"] = details_df["userid"].map(clean_str)
+            # The supplied workbook currently has one row per user (no timestamp column).
+            # If duplicates are introduced later, the last row in the workbook is used.
+            details_df = details_df.drop_duplicates(subset=["userid"], keep="last")
+            for _, row in details_df.iterrows():
+                key = clean_str(row["userid"])
+                if key:
+                    details_map[key] = row[required_detail_columns[1:]].to_dict()
+
         self.eligibility_map = eligibility_map
         self.ml_map = ml_map
         self.blocked_map = blocked_map
+        self.details_map = details_map
         self.all_seen_reasons = seen_reasons
         self._mtimes = self._current_mtimes()
 
@@ -306,6 +337,7 @@ class EligibilityStore:
                 "headline": f"User ID {user_id} is eligible",
                 "failing_summary": None,
                 "rule_checks": [],
+                "underwriting_details": self.details_map.get(user_id),
             }
 
         rule_checks, failing_names = self._build_rule_checks(user_id)
@@ -332,6 +364,7 @@ class EligibilityStore:
             "headline": f"User ID {user_id} is eligible",
             "failing_summary": None,
             "rule_checks": rule_checks,
+            "underwriting_details": self.details_map.get(user_id),
         }
 
 
@@ -427,6 +460,7 @@ st.markdown(
 
 # Verify that the required data files are present before accepting a lookup.
 required_files = [ELIGIBILITY_CSV, ML_OUTPUT_CSV, BLOCKED_USERS_CSV]
+optional_detail_file_missing = not EXI_DETAILS_XLSX.exists()
 missing_files = [path.name for path in required_files if not path.exists()]
 
 if missing_files:
@@ -479,6 +513,46 @@ if check_clicked:
                 """,
                 unsafe_allow_html=True,
             )
+
+            # Show detailed underwriting information only for eligible users.
+            if result.get("found") and result.get("eligible"):
+                st.subheader("Detailed Underwriting Information")
+                details = result.get("underwriting_details")
+                if details:
+                    def display_amount(value):
+                        if pd.isna(value) or value == "":
+                            return "N/A"
+                        try:
+                            return f"₹{float(value):,.0f}"
+                        except (TypeError, ValueError):
+                            return str(value)
+
+                    def display_percent(value):
+                        if pd.isna(value) or value == "":
+                            return "N/A"
+                        try:
+                            return f"{float(value) * 100:g}%"
+                        except (TypeError, ValueError):
+                            return str(value)
+
+                    metric_items = [
+                        ("Last Loan Amount", display_amount(details.get("last_loan_amount"))),
+                        ("Eligible Amount", display_amount(details.get("eligible_amount"))),
+                        ("Lender", clean_str(details.get("lender")) or "N/A"),
+                        ("Interest Rate", display_percent(details.get("interest_rate"))),
+                        ("Processing Fees", display_percent(details.get("processing_fees"))),
+                        ("Current DBTO", display_amount(details.get("current_dbto"))),
+                        ("Previous DBTO", display_amount(details.get("old_dbto"))),
+                    ]
+                    cols = st.columns(3)
+                    for index, (label, value) in enumerate(metric_items):
+                        with cols[index % 3]:
+                            st.metric(label, value)
+                else:
+                    st.info(
+                        "The user is eligible, but no matching underwriting-details record "
+                        "was found in EXI_latest_logs_2026_12_30.xlsx."
+                    )
 
             checks = result.get("rule_checks", [])
             if checks:
