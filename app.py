@@ -1,6 +1,7 @@
 from pathlib import Path
 from typing import Optional
 import html
+import re
 
 import pandas as pd
 import streamlit as st
@@ -55,6 +56,19 @@ def clean_str(val: object) -> str:
         return ""
     value = str(val).replace("\xa0", "").replace("\u200b", "").strip()
     return "" if value.lower() in {"nan", "none"} else value
+
+
+
+
+def normalize_user_id(val: object) -> str:
+    """Normalize numeric-looking user IDs so 123, 123.0 and '123.0' match."""
+    value = clean_str(val).replace(",", "")
+    if not value:
+        return ""
+    # CSV/Excel exports sometimes convert integer IDs to floating-point strings.
+    if re.fullmatch(r"\\d+\\.0+", value):
+        value = value.split(".", 1)[0]
+    return value
 
 
 def clean_series(series: pd.Series) -> pd.Series:
@@ -164,7 +178,7 @@ class EligibilityStore:
                 for user_id, status in zip(
                     clean_series(df[id_col]), clean_series(df[status_col])
                 ):
-                    key = clean_str(user_id)
+                    key = normalize_user_id(user_id)
                     if key:
                         eligibility_map[key] = clean_str(status)
 
@@ -181,7 +195,7 @@ class EligibilityStore:
                 for user_id, segment in zip(
                     clean_series(df[id_col]), clean_series(df[segment_col])
                 ):
-                    key = clean_str(user_id)
+                    key = normalize_user_id(user_id)
                     if key:
                         ml_map[key] = clean_str(segment)
 
@@ -195,7 +209,7 @@ class EligibilityStore:
                 for user_id, reason in zip(
                     clean_series(df[id_col]), clean_series(df[reason_col])
                 ):
-                    key = clean_str(user_id)
+                    key = normalize_user_id(user_id)
                     raw_reason = clean_str(reason)
                     if key and raw_reason:
                         reasons = blocked_map.setdefault(key, [])
@@ -207,7 +221,7 @@ class EligibilityStore:
         # Load the separate underwriting-details Excel file.
         details_map: dict[str, dict] = {}
         if self.details_path.exists():
-            details_df = pd.read_excel(self.details_path, dtype={"userid": str})
+            details_df = pd.read_excel(self.details_path, sheet_name="result", dtype={"userid": str})
             details_df = normalize_columns(details_df)
             required_detail_columns = [
                 "userid", "last_loan_amount", "eligible_amount", "lender",
@@ -221,7 +235,7 @@ class EligibilityStore:
                     "Missing columns in EXI details Excel: " + ", ".join(missing_detail_columns)
                 )
 
-            details_df["userid"] = details_df["userid"].map(clean_str)
+            details_df["userid"] = details_df["userid"].map(normalize_user_id)
             # The supplied workbook currently has one row per user (no timestamp column).
             # If duplicates are introduced later, the last row in the workbook is used.
             details_df = details_df.drop_duplicates(subset=["userid"], keep="last")
@@ -298,7 +312,7 @@ class EligibilityStore:
 
     def evaluate_user(self, raw_user_id: str) -> dict:
         self.ensure_fresh()
-        user_id = clean_str(raw_user_id)
+        user_id = normalize_user_id(raw_user_id)
 
         if not user_id:
             raise ValueError("User ID is required.")
